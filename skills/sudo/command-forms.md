@@ -52,6 +52,19 @@ semantics (`&&` runs the next segment only on success). If you pass an operator 
 argument (`sudo cp a b '&&' chown x b`), the client escapes it to a literal, and it does not
 chain.
 
+**A lone argument is always a shell line.** Every `|`, `;` or `&&` in it is an operator, also
+one inside a value: a format template, a regex, a sed expression. Use the single-argument form
+ONLY for a real compound. For a plain command, pass each argument on its own. The client quotes
+each one, so a literal `|` stays literal:
+
+```bash
+# ❌ one argument: the | in the template becomes a pipe ("sh: {{.State.Status}}: not found")
+sudo "docker inspect --format {{.Name}}|{{.State.Status}} $c"
+
+# ✅ separate arguments: the template reaches docker as one argument
+sudo docker inspect --format '{{.Name}}|{{.State.Status}}' "$c"
+```
+
 The daemon rejects these characters even inside the quoted argument: unquoted `$`, backtick,
 `(`, `)`, `<`, `>`, a bare `&`, newline. If you need one as a literal, use the multi-argument
 form (`sudo echo '$HOME'`).
@@ -96,6 +109,16 @@ sudo 'iotop -b -n 1 | head -5'
 
 # ✅ only "iotop -b -n 1" goes through aisudo; head runs as you
 sudo iotop -b -n 1 | head -5
+```
+
+**A reader that exits early kills the command.** When the reader quits before the output ends
+(`head`, `grep -m1`, `jq` on a line that is not JSON), the client dies on its next write. The
+daemon then kills the approved command mid-run ("Client disconnected during command
+execution"). That is harmless for a read. For a command that changes state, write the output to
+a file and read the file afterwards:
+
+```bash
+sudo apt-get upgrade -y > /tmp/upgrade.log 2>&1; tail -20 /tmp/upgrade.log
 ```
 
 ## Flags

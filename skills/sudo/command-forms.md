@@ -123,6 +123,6 @@ sudo apt-get upgrade -y > /tmp/upgrade.log 2>&1; tail -20 /tmp/upgrade.log
 
 ## Flags
 
-aisudo flags (`-r`, `-n`, `-l`, `--status`, `--request-rule`) go **before** the command name.
+aisudo flags (`-r`, `-n`, `-l`, `--status`, `--request-rule`, `--duration`) go **before** the command name.
 After the command name, every argument belongs to the command. So `sudo df -h` passes `-h` to
 `df` (fixed in ai-sudo `c48a519`).

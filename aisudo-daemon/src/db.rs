@@ -51,6 +51,15 @@ pub struct TempRuleRow {
     pub reason: Option<String>,
 }
 
+/// One active (approved, unexpired) temp rule, as `--list-rules` and `--revoke-rule` see it.
+#[derive(Debug, Clone)]
+pub struct ActiveTempRuleRow {
+    pub id: String,
+    /// The JSON array stored in `temp_rules.patterns`.
+    pub patterns_json: String,
+    pub expires_at: String,
+}
+
 /// Parse a datetime string that may be RFC3339 or SQLite's `datetime('now')` format.
 pub(crate) fn parse_datetime(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
@@ -209,6 +218,8 @@ impl Database {
     /// reads them back out of the DB and a drift would silently stop excluding.
     pub const DECIDED_BY_ALLOWLIST: &'static str = "allowlist";
     pub const DECIDED_BY_TEMP_RULE: &'static str = "temp_rule";
+    /// `decided_by` of a temp rule that its own user ended with `--revoke-rule` (#3270).
+    pub const DECIDED_BY_CLIENT_REVOKE: &'static str = "client_revoke";
     pub const DECIDED_BY_NOPASSWD: &'static str = "nopasswd";
     /// The requester disconnected while its request waited for a human, so the daemon
     /// withdrew it (#2741). Recorded as denied. It still counts towards the rate limit:
@@ -560,19 +571,44 @@ impl Database {
         Ok(rows)
     }
 
-    /// Get active temp rules with their patterns and expiry time (for --list-rules).
-    pub fn get_active_temp_rules_detailed(&self, user: &str) -> Result<Vec<(String, String)>> {
+    /// Get active temp rules with their id, patterns and expiry time (for --list-rules
+    /// and --revoke-rule).
+    pub fn get_active_temp_rules_detailed(&self, user: &str) -> Result<Vec<ActiveTempRuleRow>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT patterns, expires_at FROM temp_rules
+            "SELECT id, patterns, expires_at FROM temp_rules
              WHERE user = ?1 AND status = 'approved'
-             AND datetime(replace(substr(expires_at, 1, 19), 'T', ' ')) > datetime('now')",
+             AND datetime(replace(substr(expires_at, 1, 19), 'T', ' ')) > datetime('now')
+             ORDER BY requested_at",
         )?;
         let rows = stmt
-            .query_map(params![user], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map(params![user], |row| {
+                Ok(ActiveTempRuleRow {
+                    id: row.get(0)?,
+                    patterns_json: row.get(1)?,
+                    expires_at: row.get(2)?,
+                })
+            })?
             .filter_map(|r| r.ok())
             .collect();
         Ok(rows)
+    }
+
+    /// End an approved temp rule of `user` before its expiry (#3270). Returns false when
+    /// no row changed: the id is not this user's, or the rule already expired or ended.
+    /// The user check is part of the WHERE, so one user can never end another's rule.
+    pub fn revoke_temp_rule(&self, user: &str, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute(
+            "UPDATE temp_rules SET status = 'revoked', decided_at = datetime('now'), decided_by = ?1
+             WHERE id = ?2 AND user = ?3 AND status = 'approved'",
+            params![Self::DECIDED_BY_CLIENT_REVOKE, id, user],
+        )?;
+        drop(conn);
+        if changed > 0 {
+            self.audit_log(id, "temp_rule_revoked", &format!("by={user}"))?;
+        }
+        Ok(changed > 0)
     }
 
     pub fn expire_temp_rules(&self) -> Result<Vec<String>> {
@@ -1368,7 +1404,81 @@ mod tests {
 
         let detailed = db.get_active_temp_rules_detailed("alice").unwrap();
         assert_eq!(detailed.len(), 1);
-        assert_eq!(detailed[0].0, patterns);
+        assert_eq!(detailed[0].id, "r1");
+        assert_eq!(detailed[0].patterns_json, patterns);
+        assert_eq!(detailed[0].expires_at, future);
+    }
+
+    fn approved_rule(db: &Database, id: &str, user: &str, pattern: &str) {
+        let now = chrono::Utc::now();
+        let future = (now + chrono::Duration::seconds(3600)).to_rfc3339();
+        let patterns = serde_json::to_string(&vec![pattern]).unwrap();
+        db.insert_temp_rule(
+            id,
+            user,
+            &patterns,
+            3600,
+            &now.to_rfc3339(),
+            &future,
+            "n",
+            None,
+        )
+        .unwrap();
+        db.update_temp_rule_decision(id, Decision::Approved, "test")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_revoked_temp_rule_stops_being_active() {
+        let (_dir, db) = test_db();
+        approved_rule(&db, "r1", "alice", "make");
+        approved_rule(&db, "r2", "alice", "ls");
+
+        assert!(db.revoke_temp_rule("alice", "r1").unwrap());
+
+        let active = db.get_active_temp_rules("alice").unwrap();
+        assert_eq!(active, vec![r#"["ls"]"#.to_string()]);
+        let rule = db.get_temp_rule("r1").unwrap().unwrap();
+        assert_eq!(rule.status, "revoked");
+        assert_eq!(
+            rule.decided_by.as_deref(),
+            Some(Database::DECIDED_BY_CLIENT_REVOKE)
+        );
+        assert!(db
+            .audit_details_for_test("r1")
+            .iter()
+            .any(|d| d.contains("by=alice")));
+        // A second revoke changes nothing.
+        assert!(!db.revoke_temp_rule("alice", "r1").unwrap());
+    }
+
+    #[test]
+    fn a_user_cannot_revoke_another_users_temp_rule() {
+        let (_dir, db) = test_db();
+        approved_rule(&db, "r1", "alice", "make");
+
+        assert!(!db.revoke_temp_rule("mallory", "r1").unwrap());
+        assert_eq!(db.get_active_temp_rules("alice").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_pending_temp_rule_is_not_revoked() {
+        let (_dir, db) = test_db();
+        let now = chrono::Utc::now();
+        let future = (now + chrono::Duration::seconds(3600)).to_rfc3339();
+        db.insert_temp_rule(
+            "p1",
+            "alice",
+            r#"["make"]"#,
+            3600,
+            &now.to_rfc3339(),
+            &future,
+            "n",
+            None,
+        )
+        .unwrap();
+        assert!(!db.revoke_temp_rule("alice", "p1").unwrap());
+        assert_eq!(db.get_temp_rule("p1").unwrap().unwrap().status, "pending");
     }
 
     #[test]

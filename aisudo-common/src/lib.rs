@@ -217,8 +217,29 @@ pub struct HistoryResponse {
 /// An active temporary rule with its patterns and expiry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveTempRule {
+    /// The rule's id, which `--revoke-rule` takes (#3270). Empty from a daemon that
+    /// predates revoke.
+    #[serde(default)]
+    pub id: String,
     pub patterns: Vec<String>,
     pub expires_at: String,
+}
+
+/// Request to end active temp rules early (#3270). No approval is asked: revoking only
+/// removes privilege. The daemon acts only on rules of the connecting user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeTempRuleRequest {
+    pub user: String,
+    /// A rule id, a unique prefix of one, or `all` for every active temp rule of the user.
+    pub id: String,
+}
+
+/// Response to a [`RevokeTempRuleRequest`]: the rules that it ended.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeTempRuleResponse {
+    pub revoked: Vec<ActiveTempRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Response containing all active rules for a user.
@@ -305,6 +326,7 @@ pub enum SocketMessage {
     BwGet(BwGetRequest),
     BwLock(BwLockRequest),
     BwStatus(BwStatusRequest),
+    RevokeTempRule(RevokeTempRuleRequest),
 }
 
 /// Which path a sudo request took, sent BEFORE the decision when the client set
@@ -568,6 +590,24 @@ mod tests {
     }
 
     #[test]
+    fn socket_message_revoke_temp_rule_roundtrip() {
+        let msg = SocketMessage::RevokeTempRule(RevokeTempRuleRequest {
+            user: "test".to_string(),
+            id: "all".to_string(),
+        });
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"type\":\"revoke_temp_rule\""), "{json}");
+        let _: SocketMessage = serde_json::from_str(&json).unwrap();
+    }
+
+    #[test]
+    fn an_active_temp_rule_from_a_daemon_without_ids_still_parses() {
+        let r: ActiveTempRule =
+            serde_json::from_str(r#"{"patterns":["ls"],"expires_at":"x"}"#).unwrap();
+        assert_eq!(r.id, "");
+    }
+
+    #[test]
     fn sudo_response_serde() {
         let resp = SudoResponse {
             request_id: "abc".to_string(),
@@ -735,6 +775,7 @@ mod tests {
             allowlist_run_as: Default::default(),
             allowlist: vec!["apt list".to_string()],
             temp_rules: vec![ActiveTempRule {
+                id: "r1".to_string(),
                 patterns: vec!["docker ps".to_string()],
                 expires_at: "2025-01-01T00:00:00Z".to_string(),
             }],

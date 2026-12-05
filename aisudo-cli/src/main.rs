@@ -1,7 +1,7 @@
 use aisudo_common::{
-    Decision, ExecOutput, ListRulesRequest, ListRulesResponse, RequestMode, RequestStatus,
-    SocketMessage, StatusFrame, SudoRequest, SudoResponse, TempRuleRequest, TempRuleResponse,
-    DEFAULT_SOCKET_PATH,
+    ActiveTempRule, Decision, ExecOutput, ListRulesRequest, ListRulesResponse, RequestMode,
+    RequestStatus, RevokeTempRuleRequest, RevokeTempRuleResponse, SocketMessage, StatusFrame,
+    SudoRequest, SudoResponse, TempRuleRequest, TempRuleResponse, DEFAULT_SOCKET_PATH,
 };
 use base64::Engine as _;
 use shell_escape::escape;
@@ -56,8 +56,13 @@ fn main() -> ExitCode {
             "--history" => {
                 return handle_history(&args, i);
             }
-            "--request-rule" => {
+            // `--duration` only belongs to --request-rule; seeing it first is fine
+            // (`sudo --duration 60 --request-rule ...`), handle_request_rule checks.
+            "--request-rule" | "--duration" => {
                 return handle_request_rule(&args);
+            }
+            "--revoke-rule" => {
+                return handle_revoke_rule(&args[i + 1..]);
             }
             "-r" | "--reason" => {
                 i += 1;
@@ -337,9 +342,10 @@ fn main() -> ExitCode {
 fn print_usage() {
     eprintln!("Usage: {} [OPTIONS] <command> [args...]", BINARY_NAME);
     eprintln!(
-        "       {} --request-rule --duration <seconds> [-r \"reason\"] <pattern> [pattern...]",
+        "       {} --request-rule --duration <seconds> [-r \"reason\"] <command> [args...]",
         BINARY_NAME
     );
+    eprintln!("       {} --revoke-rule [<id>|all]", BINARY_NAME);
     eprintln!("       {} -l | --list-rules", BINARY_NAME);
     eprintln!("       {} --status", BINARY_NAME);
     eprintln!("       {} --history [N]", BINARY_NAME);
@@ -350,66 +356,94 @@ fn print_usage() {
     eprintln!("  -n, --dry-run            Check if command would be approved without executing");
     eprintln!("  -u, --user <user>        Run the command as this user instead of root");
     eprintln!("  -l, --list-rules         Show active rules for current user");
+    eprintln!("  --request-rule           Ask for a temp rule: the whole command after the");
+    eprintln!("                           options is ONE pattern, written as for a normal sudo");
+    eprintln!("  --revoke-rule [<id>|all] End your temp rule now (an id prefix will do);");
+    eprintln!("                           with no id, list active temp rules and their ids");
     eprintln!("  --status                 Show daemon status");
     eprintln!("  --history [N]            Show last N requests (default 20)");
     eprintln!("  -h, --help               Show this help message");
 }
 
-fn handle_request_rule(args: &[String]) -> ExitCode {
+const REQUEST_RULE_USAGE: &str =
+    "Usage: sudo --request-rule --duration <seconds> [-r \"reason\"] <command> [args...]";
+
+/// What `--request-rule` was asked for: options first, then ONE command pattern.
+#[derive(Debug, PartialEq)]
+struct RuleRequestArgs {
+    duration: u32,
+    reason: Option<String>,
+    pattern: String,
+}
+
+/// Parse `--request-rule` arguments (argv without argv[0]) the way normal sudo parses a
+/// command line: options up to the first word that is not one (or up to `--`), and
+/// everything after is the command (#3270). The command becomes one pattern, rendered by
+/// `build_command`, the same function that renders `sudo <words>` for the daemon. So the
+/// rule matches exactly the command string that running those words sends.
+///
+/// Before #3270 every word that was not an option became its own pattern, so
+/// `make -C /x update` gave four rules and `make` alone auto-approved any make as root.
+fn parse_request_rule_args(args: &[String]) -> Result<RuleRequestArgs, String> {
     let mut duration: Option<u32> = None;
     let mut reason: Option<String> = None;
-    let mut patterns: Vec<String> = Vec::new();
-
-    let mut i = 1; // skip argv[0]
+    let mut seen_request_rule = false;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--request-rule" => {}
+            "--request-rule" => seen_request_rule = true,
             "--duration" => {
                 i += 1;
-                if i >= args.len() {
-                    eprintln!("{}: --duration requires a value", BINARY_NAME);
-                    return ExitCode::from(1);
-                }
-                match args[i].parse::<u32>() {
-                    Ok(d) => duration = Some(d),
-                    Err(_) => {
-                        eprintln!("{}: --duration must be a positive integer", BINARY_NAME);
-                        return ExitCode::from(1);
-                    }
-                }
+                let v = args.get(i).ok_or("--duration requires a value")?;
+                duration = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| "--duration must be a positive integer".to_string())?,
+                );
             }
             "-r" | "--reason" => {
                 i += 1;
-                if i >= args.len() {
-                    eprintln!("{}: -r/--reason requires a value", BINARY_NAME);
-                    return ExitCode::from(1);
-                }
-                reason = Some(args[i].clone());
+                reason = Some(args.get(i).ok_or("-r/--reason requires a value")?.clone());
             }
-            other => {
-                patterns.push(other.to_string());
+            "--" => {
+                i += 1;
+                break;
             }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized option '{other}' for --request-rule"));
+            }
+            _ => break,
         }
         i += 1;
     }
+    if !seen_request_rule {
+        return Err("--duration is only valid with --request-rule".to_string());
+    }
+    let duration = duration.ok_or("--duration is required with --request-rule")?;
+    let words = &args[i.min(args.len())..];
+    if words.is_empty() {
+        return Err("a command is required".to_string());
+    }
+    Ok(RuleRequestArgs {
+        duration,
+        reason,
+        pattern: build_command(words),
+    })
+}
 
-    let duration = match duration {
-        Some(d) => d,
-        None => {
-            eprintln!(
-                "{}: --duration is required with --request-rule",
-                BINARY_NAME
-            );
-            eprintln!("Usage: sudo --request-rule --duration <seconds> [-r \"reason\"] <pattern> [pattern...]");
+fn handle_request_rule(args: &[String]) -> ExitCode {
+    let RuleRequestArgs {
+        duration,
+        reason,
+        pattern,
+    } = match parse_request_rule_args(&args[1..]) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{}: {e}", BINARY_NAME);
+            eprintln!("{REQUEST_RULE_USAGE}");
             return ExitCode::from(1);
         }
     };
-
-    if patterns.is_empty() {
-        eprintln!("{}: at least one pattern is required", BINARY_NAME);
-        eprintln!("Usage: sudo --request-rule --duration <seconds> [-r \"reason\"] <pattern> [pattern...]");
-        return ExitCode::from(1);
-    }
+    let patterns = vec![pattern];
 
     let user = get_current_user();
 
@@ -426,8 +460,8 @@ fn handle_request_rule(args: &[String]) -> ExitCode {
         std::env::var("AISUDO_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string());
 
     eprintln!(
-        "sudo: requesting temp rule for patterns {:?} (duration: {}s)",
-        patterns, duration
+        "sudo: requesting temp rule for: {} (duration: {}s)",
+        patterns[0], duration
     );
 
     let stream = match UnixStream::connect(&socket_path) {
@@ -524,12 +558,9 @@ fn handle_request_rule(args: &[String]) -> ExitCode {
     }
 }
 
-fn handle_list_rules() -> ExitCode {
-    let user = get_current_user();
-
-    let request = ListRulesRequest { user: user.clone() };
-    let msg = SocketMessage::ListRules(request);
-
+/// Send one message to the daemon and return its one-line reply. `what` names the
+/// request in error messages. Errors are already printed; the Err is the exit code.
+fn daemon_roundtrip(msg: &SocketMessage, what: &str) -> Result<String, ExitCode> {
     let socket_path =
         std::env::var("AISUDO_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string());
 
@@ -541,7 +572,7 @@ fn handle_list_rules() -> ExitCode {
                 BINARY_NAME
             );
             eprintln!("{}: is the daemon running?", BINARY_NAME);
-            return ExitCode::from(1);
+            return Err(ExitCode::from(1));
         }
     };
 
@@ -551,57 +582,133 @@ fn handle_list_rules() -> ExitCode {
         Ok(w) => w,
         Err(e) => {
             eprintln!("{}: socket error: {e}", BINARY_NAME);
-            return ExitCode::from(1);
+            return Err(ExitCode::from(1));
         }
     };
 
-    let msg_json = match serde_json::to_string(&msg) {
+    let msg_json = match serde_json::to_string(msg) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("{}: serialization error: {e}", BINARY_NAME);
-            return ExitCode::from(1);
+            return Err(ExitCode::from(1));
         }
     };
 
-    if let Err(e) = writer.write_all(msg_json.as_bytes()) {
+    if let Err(e) = writer
+        .write_all(msg_json.as_bytes())
+        .and_then(|_| writer.write_all(b"\n"))
+        .and_then(|_| writer.flush())
+    {
         eprintln!("{}: write error: {e}", BINARY_NAME);
-        return ExitCode::from(1);
-    }
-    if let Err(e) = writer.write_all(b"\n") {
-        eprintln!("{}: write error: {e}", BINARY_NAME);
-        return ExitCode::from(1);
-    }
-    if let Err(e) = writer.flush() {
-        eprintln!("{}: flush error: {e}", BINARY_NAME);
-        return ExitCode::from(1);
+        return Err(ExitCode::from(1));
     }
 
     let reader = BufReader::new(stream);
-    let mut lines = reader.lines();
-
-    let first_line = match lines.next() {
-        Some(Ok(line)) => line,
+    match reader.lines().next() {
+        Some(Ok(line)) => Ok(line),
         Some(Err(e)) => {
-            eprintln!(
-                "{}: connection to daemon lost (list_rules): {e}",
-                BINARY_NAME
-            );
-            return ExitCode::from(1);
+            eprintln!("{}: connection to daemon lost ({what}): {e}", BINARY_NAME);
+            Err(ExitCode::from(1))
         }
         None => {
             eprintln!("{}: daemon closed connection unexpectedly", BINARY_NAME);
-            return ExitCode::from(1);
+            Err(ExitCode::from(1))
         }
-    };
+    }
+}
 
-    let response: ListRulesResponse = match serde_json::from_str(&first_line) {
+fn fetch_rules(user: &str) -> Result<ListRulesResponse, ExitCode> {
+    let msg = SocketMessage::ListRules(ListRulesRequest {
+        user: user.to_string(),
+    });
+    let line = daemon_roundtrip(&msg, "list_rules")?;
+    serde_json::from_str(&line).map_err(|e| {
+        eprintln!("{}: invalid response from daemon: {e}", BINARY_NAME);
+        ExitCode::from(1)
+    })
+}
+
+fn print_temp_rule(rule: &ActiveTempRule) {
+    if !rule.id.is_empty() {
+        println!("  id:       {}", rule.id);
+    }
+    println!("  patterns: {:?}", rule.patterns);
+    println!("  expires:  {}", rule.expires_at);
+    println!();
+}
+
+/// `--revoke-rule [<id>|all]` (#3270). With no id, list the active temp rules and their
+/// ids; nothing is revoked. `rest` is argv after the flag.
+fn handle_revoke_rule(rest: &[String]) -> ExitCode {
+    let user = get_current_user();
+    match rest {
+        [] => {
+            let response = match fetch_rules(&user) {
+                Ok(r) => r,
+                Err(code) => return code,
+            };
+            println!("Active temp rules for user: {user}");
+            if response.temp_rules.is_empty() {
+                println!("  (none)");
+            } else {
+                println!();
+                for rule in &response.temp_rules {
+                    print_temp_rule(rule);
+                }
+                println!("End one with: sudo --revoke-rule <id>   (or: all)");
+            }
+            ExitCode::from(0)
+        }
+        [id] if !id.starts_with('-') => {
+            let msg = SocketMessage::RevokeTempRule(RevokeTempRuleRequest {
+                user,
+                id: id.clone(),
+            });
+            let line = match daemon_roundtrip(&msg, "revoke_rule") {
+                Ok(l) => l,
+                Err(code) => return code,
+            };
+            let response: RevokeTempRuleResponse = match serde_json::from_str(&line) {
+                Ok(r) => r,
+                Err(_) => {
+                    // A daemon that predates #3270 does not know the message.
+                    eprintln!(
+                        "{}: the daemon did not understand --revoke-rule; check that it is up to date",
+                        BINARY_NAME
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            if let Some(err) = response.error {
+                eprintln!("{}: revoke refused: {err}", BINARY_NAME);
+                return ExitCode::from(1);
+            }
+            if response.revoked.is_empty() {
+                eprintln!("{}: no active temp rules to revoke", BINARY_NAME);
+            }
+            for rule in &response.revoked {
+                eprintln!(
+                    "{}: revoked temp rule {} ({})",
+                    BINARY_NAME,
+                    rule.id,
+                    rule.patterns.join(" | ")
+                );
+            }
+            ExitCode::from(0)
+        }
+        _ => {
+            eprintln!("Usage: sudo --revoke-rule [<id>|all]");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn handle_list_rules() -> ExitCode {
+    let user = get_current_user();
+    let response = match fetch_rules(&user) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("{}: invalid response from daemon: {e}", BINARY_NAME);
-            return ExitCode::from(1);
-        }
+        Err(code) => return code,
     };
-
     println!("Active rules for user: {user}");
     println!();
 
@@ -630,9 +737,7 @@ fn handle_list_rules() -> ExitCode {
         println!("  (none)");
     } else {
         for rule in &response.temp_rules {
-            println!("  patterns: {:?}", rule.patterns);
-            println!("  expires:  {}", rule.expires_at);
-            println!();
+            print_temp_rule(rule);
         }
     }
 
@@ -1466,6 +1571,46 @@ mod tests {
         assert_eq!(args[1], "Cargo.toml");
     }
 
+    fn argv(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn request_rule_makes_one_pattern_from_all_command_words() {
+        let r = parse_request_rule_args(&argv(&[
+            "--request-rule",
+            "--duration",
+            "14400",
+            "-r",
+            "deploy",
+            "make",
+            "-C",
+            "/home/rich/git/foci",
+            "update",
+        ]))
+        .unwrap();
+        assert_eq!(
+            r,
+            RuleRequestArgs {
+                duration: 14400,
+                reason: Some("deploy".to_string()),
+                pattern: "make -C /home/rich/git/foci update".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn request_rule_refusals() {
+        let err = |v: &[&str]| parse_request_rule_args(&argv(v)).unwrap_err();
+        assert!(err(&["--request-rule", "make"]).contains("--duration is required"));
+        assert!(err(&["--duration", "5", "make"]).contains("only valid with --request-rule"));
+        assert!(err(&["--request-rule", "--duration", "x", "make"]).contains("positive integer"));
+        assert!(err(&["--request-rule", "--duration"]).contains("requires a value"));
+        assert!(err(&["--request-rule", "--duration", "5", "-x", "make"]).contains("'-x'"));
+        assert!(err(&["--request-rule", "--duration", "5"]).contains("command is required"));
+        assert!(err(&["--request-rule", "--duration", "5", "--"]).contains("command is required"));
+    }
+
     #[test]
     fn test_is_aisudo_flag() {
         assert!(is_aisudo_flag("-l"));
@@ -1671,6 +1816,8 @@ fn is_aisudo_flag(arg: &str) -> bool {
             | "--status"
             | "--history"
             | "--request-rule"
+            | "--revoke-rule"
+            | "--duration"
             | "-r"
             | "--reason"
             | "-t"
@@ -1691,11 +1838,11 @@ fn find_command_start(args: &[String]) -> usize {
             "-r" | "--reason" => {
                 i += 2;
             }
-            "-t" | "--timeout" | "-u" | "--user" => {
+            "-t" | "--timeout" | "-u" | "--user" | "--duration" => {
                 i += 2;
             }
             "-n" | "--dry-run" | "-l" | "--list-rules" | "--status" | "--history"
-            | "--request-rule" => {
+            | "--request-rule" | "--revoke-rule" => {
                 i += 1;
             }
             "--" => {

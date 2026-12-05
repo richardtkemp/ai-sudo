@@ -1,8 +1,9 @@
 use aisudo_common::{
     ActiveTempRule, BwGetResponse, BwLockResponse, BwStatusResponse, Decision, ExecOutput,
     HistoryRequest, HistoryResponse, ListRulesRequest, ListRulesResponse, RequestMode,
-    RequestStatus, SocketMessage, StatusFrame, StatusRequest, StatusResponse, SudoRequest,
-    SudoRequestRecord, SudoResponse, TempRuleRequest, TempRuleResponse,
+    RequestStatus, RevokeTempRuleRequest, RevokeTempRuleResponse, SocketMessage, StatusFrame,
+    StatusRequest, StatusResponse, SudoRequest, SudoRequestRecord, SudoResponse, TempRuleRequest,
+    TempRuleResponse,
 };
 use anyhow::Result;
 use base64::Engine as _;
@@ -22,7 +23,7 @@ use crate::bw_session::BwSessionManager;
 use crate::config::{
     AllowlistArgs, ArgRule, BinaryOwnershipCheck, ConfigHolder, LimitsConfig, RateLimitMode,
 };
-use crate::db::Database;
+use crate::db::{ActiveTempRuleRow, Database};
 use crate::notification::{
     BwConfirmRecord, BwRequestRecord, CompletionInfo, NotificationBackend, RunOutcome,
     TempRuleRecord,
@@ -858,6 +859,10 @@ async fn handle_connection(
                     allowlist_run_as,
                 )
                 .await
+            }
+            SocketMessage::RevokeTempRule(mut request) => {
+                override_user_from_peer(&mut request.user, peer_uid);
+                handle_revoke_temp_rule(request, &mut writer, db).await
             }
             SocketMessage::Status(mut request) => {
                 override_user_from_peer(&mut request.user, peer_uid);
@@ -1777,16 +1782,7 @@ async fn handle_list_rules(
 
     // Gather temp rules from DB
     let temp_rule_rows = db.get_active_temp_rules_detailed(&user)?;
-    let temp_rules: Vec<ActiveTempRule> = temp_rule_rows
-        .into_iter()
-        .filter_map(|(patterns_json, expires_at)| {
-            let patterns: Vec<String> = serde_json::from_str(&patterns_json).ok()?;
-            Some(ActiveTempRule {
-                patterns,
-                expires_at,
-            })
-        })
-        .collect();
+    let temp_rules: Vec<ActiveTempRule> = temp_rule_rows.iter().filter_map(to_active).collect();
 
     // Gather NOPASSWD rules via spawn_blocking
     let sudoers_ref = Arc::clone(&sudoers);
@@ -1809,6 +1805,84 @@ async fn handle_list_rules(
     writer.write_all(b"\n").await?;
     writer.flush().await?;
 
+    Ok(())
+}
+
+fn to_active(row: &ActiveTempRuleRow) -> Option<ActiveTempRule> {
+    Some(ActiveTempRule {
+        id: row.id.clone(),
+        patterns: serde_json::from_str(&row.patterns_json).ok()?,
+        expires_at: row.expires_at.clone(),
+    })
+}
+
+/// Which of `rows` a `--revoke-rule <selector>` names: `all`, or the one rule whose id
+/// starts with the selector. No match and an ambiguous prefix are both refusals, so a
+/// typo never ends a rule the user did not mean.
+fn select_rules_to_revoke<'a>(
+    rows: &'a [ActiveTempRuleRow],
+    selector: &str,
+) -> std::result::Result<Vec<&'a ActiveTempRuleRow>, String> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return Err("no rule id given (sudo -l lists the ids)".to_string());
+    }
+    if selector == "all" {
+        return Ok(rows.iter().collect());
+    }
+    let matches: Vec<&ActiveTempRuleRow> =
+        rows.iter().filter(|r| r.id.starts_with(selector)).collect();
+    match matches.len() {
+        0 => Err(format!(
+            "no active temp rule matches '{selector}' (sudo -l lists the ids)"
+        )),
+        1 => Ok(matches),
+        n => Err(format!(
+            "'{selector}' matches {n} active temp rules; give more of the id"
+        )),
+    }
+}
+
+/// End temp rules early (#3270). Before this, the only way was a hand-written UPDATE of
+/// the daemon's database. No approval is asked: it can only remove the caller's own
+/// privilege (the user comes from SO_PEERCRED, and the UPDATE is keyed on it).
+async fn handle_revoke_temp_rule(
+    request: RevokeTempRuleRequest,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    db: Arc<Database>,
+) -> Result<()> {
+    info!(
+        "Received revoke-temp-rule request: user={} id={}",
+        request.user, request.id
+    );
+    let rows = db.get_active_temp_rules_detailed(&request.user)?;
+    let response = match select_rules_to_revoke(&rows, &request.id) {
+        Err(e) => RevokeTempRuleResponse {
+            revoked: Vec::new(),
+            error: Some(e),
+        },
+        Ok(selected) => {
+            let mut revoked = Vec::new();
+            for row in selected {
+                // A rule can expire between the read and this write; report only the
+                // rows this call actually ended.
+                if db.revoke_temp_rule(&request.user, &row.id)? {
+                    info!("Temp rule {} revoked by its user {}", row.id, request.user);
+                    if let Some(rule) = to_active(row) {
+                        revoked.push(rule);
+                    }
+                }
+            }
+            RevokeTempRuleResponse {
+                revoked,
+                error: None,
+            }
+        }
+    };
+    let resp_json = serde_json::to_string(&response)?;
+    writer.write_all(resp_json.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -4395,6 +4469,151 @@ mod tests {
         assert!(response.expires_at.is_some());
     }
 
+    fn active_row(id: &str) -> ActiveTempRuleRow {
+        ActiveTempRuleRow {
+            id: id.to_string(),
+            patterns_json: r#"["make"]"#.to_string(),
+            expires_at: "x".to_string(),
+        }
+    }
+
+    #[test]
+    fn revoke_selector_takes_all_a_unique_prefix_or_refuses() {
+        let rows = vec![
+            active_row("3f2a-1"),
+            active_row("3f2b-2"),
+            active_row("9c00-3"),
+        ];
+        let ids = |r: Vec<&ActiveTempRuleRow>| r.iter().map(|x| x.id.clone()).collect::<Vec<_>>();
+
+        assert_eq!(ids(select_rules_to_revoke(&rows, "all").unwrap()).len(), 3);
+        assert_eq!(
+            ids(select_rules_to_revoke(&rows, "9c").unwrap()),
+            vec!["9c00-3"]
+        );
+        assert_eq!(
+            ids(select_rules_to_revoke(&rows, "3f2b-2").unwrap()),
+            vec!["3f2b-2"]
+        );
+        let e = select_rules_to_revoke(&rows, "3f2").unwrap_err();
+        assert!(e.contains("matches 2"), "{e}");
+        let e = select_rules_to_revoke(&rows, "zz").unwrap_err();
+        assert!(e.contains("no active temp rule matches"), "{e}");
+        assert!(select_rules_to_revoke(&rows, " ").is_err());
+        assert!(select_rules_to_revoke(&[], "all").unwrap().is_empty());
+    }
+
+    /// #3270: the one pattern the CLI now sends for `make -C /x update` covers that command
+    /// (and longer forms of it), not every `make`.
+    #[test]
+    fn a_multi_word_temp_rule_does_not_cover_other_commands_of_the_same_program() {
+        let rules = vec![vec!["make -C /home/rich/git/foci update".to_string()]];
+        assert!(is_single_command_temp_rule_allowed(
+            "make -C /home/rich/git/foci update",
+            &rules
+        ));
+        assert!(!is_single_command_temp_rule_allowed("make install", &rules));
+        assert!(!is_single_command_temp_rule_allowed(
+            "make -C /home/rich/git/foci",
+            &rules
+        ));
+        // Control: the one-word rule the old CLI produced did cover it.
+        let old = vec![vec!["make".to_string()]];
+        assert!(is_single_command_temp_rule_allowed("make install", &old));
+    }
+
+    #[tokio::test]
+    async fn revoke_ends_the_callers_temp_rules_and_no_one_elses() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Arc::new(crate::db::Database::open(&dir.path().join("test.db")).unwrap());
+        let backend: Arc<dyn crate::notification::NotificationBackend> = Arc::new(MockBackend);
+        let user = real_test_user();
+        let now = chrono::Utc::now();
+        let future = (now + chrono::Duration::seconds(3600)).to_rfc3339();
+        for (id, owner) in [("mine-1", user.as_str()), ("theirs-1", "someone-else")] {
+            db.insert_temp_rule(
+                id,
+                owner,
+                r#"["make"]"#,
+                3600,
+                &now.to_rfc3339(),
+                &future,
+                "n",
+                None,
+            )
+            .unwrap();
+            db.update_temp_rule_decision(id, Decision::Approved, "test")
+                .unwrap();
+        }
+        assert!(is_temp_rule_allowed(&db, &user, "make install").unwrap());
+
+        // The client-supplied user is ignored: SO_PEERCRED decides whose rules end.
+        let msg = SocketMessage::RevokeTempRule(RevokeTempRuleRequest {
+            user: "someone-else".to_string(),
+            id: "all".to_string(),
+        });
+        let resp_line = send_and_receive(
+            Arc::clone(&db),
+            backend,
+            &serde_json::to_string(&msg).unwrap(),
+            &[],
+            &[],
+            &std::collections::HashMap::new(),
+            test_limits(),
+        )
+        .await;
+
+        let response: RevokeTempRuleResponse = serde_json::from_str(&resp_line).unwrap();
+        assert_eq!(response.error, None);
+        assert_eq!(response.revoked.len(), 1, "{resp_line}");
+        assert_eq!(response.revoked[0].id, "mine-1");
+        assert_eq!(response.revoked[0].patterns, vec!["make"]);
+        assert!(!is_temp_rule_allowed(&db, &user, "make install").unwrap());
+        assert!(is_temp_rule_allowed(&db, "someone-else", "make install").unwrap());
+    }
+
+    #[tokio::test]
+    async fn revoke_of_an_unknown_id_is_an_error_and_ends_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Arc::new(crate::db::Database::open(&dir.path().join("test.db")).unwrap());
+        let backend: Arc<dyn crate::notification::NotificationBackend> = Arc::new(MockBackend);
+        let user = real_test_user();
+        let now = chrono::Utc::now();
+        let future = (now + chrono::Duration::seconds(3600)).to_rfc3339();
+        db.insert_temp_rule(
+            "mine-1",
+            &user,
+            r#"["make"]"#,
+            3600,
+            &now.to_rfc3339(),
+            &future,
+            "n",
+            None,
+        )
+        .unwrap();
+        db.update_temp_rule_decision("mine-1", Decision::Approved, "test")
+            .unwrap();
+
+        let msg = SocketMessage::RevokeTempRule(RevokeTempRuleRequest {
+            user: user.clone(),
+            id: "nope".to_string(),
+        });
+        let resp_line = send_and_receive(
+            Arc::clone(&db),
+            backend,
+            &serde_json::to_string(&msg).unwrap(),
+            &[],
+            &[],
+            &std::collections::HashMap::new(),
+            test_limits(),
+        )
+        .await;
+        let response: RevokeTempRuleResponse = serde_json::from_str(&resp_line).unwrap();
+        assert!(response.error.is_some());
+        assert!(response.revoked.is_empty());
+        assert!(is_temp_rule_allowed(&db, &user, "make install").unwrap());
+    }
+
     #[tokio::test]
     async fn list_rules_returns_allowlist_and_temp_rules() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4442,6 +4661,7 @@ mod tests {
         assert_eq!(response.allowlist, vec!["apt list"]);
         assert_eq!(response.temp_rules.len(), 1);
         assert_eq!(response.temp_rules[0].patterns, vec!["docker ps"]);
+        assert_eq!(response.temp_rules[0].id, "r1");
     }
 
     #[tokio::test]

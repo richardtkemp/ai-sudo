@@ -58,6 +58,8 @@ sudo -r "checking disk health" smartctl -a /dev/sda   # -r = reason, shown to th
 sudo -n journalctl -n 50                              # dry run: would it auto-approve?
 sudo -u rich ls ~rich/.config                         # run as another user, not root
 sudo -l                                               # list permanent and temp rules
+sudo --request-rule --duration 3600 -r "why" make -C /x update   # temp rule: ONE pattern (allowlist.md)
+sudo --revoke-rule <id>                               # end a temp rule early (no tap)
 sudo df -h                                            # -h after the command name passes through
 ```
 

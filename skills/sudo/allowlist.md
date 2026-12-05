@@ -87,14 +87,38 @@ the later file replaces the list. `sudo -l` prints these rules in their own sect
 
 ## Temporary rules
 
-A time-limited rule. The approver approves it like any other request:
+A time-limited rule. The approver approves it like any other request. Write the command the
+way you would run it: everything after the options is **one** pattern.
 
 ```bash
+sudo --request-rule --duration 14400 -r "03:00 foci deploy on the NUC" make -C /home/rich/git/foci update
 sudo --request-rule --duration 3600 -r "timeshift access for disk cleanup" timeshift
-sudo --request-rule --duration 86400 -r "network debugging" tcpdump
 ```
 
+The first example gives the one pattern `make -C /home/rich/git/foci update`. It does not
+allow `make install`. Matching is the same prefix match as the allowlist, so the pattern also
+allows that command with more arguments after it. Quotes are not needed. A single quoted
+argument (`"make -C /x update"`) is used as given, as before.
+
+**One request gives one pattern.** For two commands, send two requests. Before ai-sudo #3270
+every word became its own pattern, so the first example gave the rules `make`, `-C`,
+`/home/rich/git/foci` and `update`: any `make` as root, with no tap. A client older than that
+fix still does this. Check the patterns line that the client prints, and the approval ask.
+
 If approved, the pattern auto-approves for that many seconds (the daemon caps it with
-`max_temp_rule_duration_seconds`). No file and no restart. `sudo -l` shows active temp rules.
+`max_temp_rule_duration_seconds`). No file and no restart. `sudo -l` shows active temp rules
+and their ids.
 A temp rule means "as root": it does not auto-approve `-u`, and it cannot be requested for another user.
 A temp rule has the allowlist's quoted-operator guard: `ls ';' touch x` still goes to a human.
+
+### End a temp rule early
+
+```bash
+sudo --revoke-rule              # list your active temp rules and their ids; ends nothing
+sudo --revoke-rule 3f2a         # end the rule whose id starts with 3f2a
+sudo --revoke-rule all          # end all your active temp rules
+```
+
+No tap: revoking only removes privilege. It acts only on your own rules. An id prefix that
+matches no rule or more than one rule is refused, and nothing ends. End a rule when the work
+it was for is done.

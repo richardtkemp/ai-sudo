@@ -3049,11 +3049,14 @@ fn contains_hidden_operator(command: &str) -> bool {
     command.chars().any(|c| HIDDEN_OPERATOR_CHARS.contains(&c))
 }
 
-/// The chain operator `|` may appear embedded inside ONE argv
-/// token without blocking auto-approve (#2562), e.g. docker's
-/// `--format "{{.Names}}|{{.Status}}"`. The other `HIDDEN_OPERATOR_CHARS`
-/// (substitution, grouping, redirection, newline) are never relaxed.
-const EMBEDDABLE_OPERATOR_CHARS: [char; 1] = ['|'];
+/// Operator chars that may appear embedded inside ONE argv token without
+/// blocking auto-approve. `|` since #2562, e.g. docker's
+/// `--format "{{.Names}}|{{.Status}}"`; the redirections `>` and `<` since
+/// #3431, e.g. `--format "{{.Source}}->{{.Destination}}"`. Each is literal
+/// text inside a quoted argument (single or double quotes, for sh as well as
+/// argv exec). The other `HIDDEN_OPERATOR_CHARS` (`;`, `&`, substitution,
+/// grouping, newline) are never relaxed.
+const EMBEDDABLE_OPERATOR_CHARS: [char; 3] = ['|', '>', '<'];
 
 /// Binaries that interpret their arguments as shell text (or launch something
 /// that does). A segment led by one of these keeps the full #1484 guard: its
@@ -5580,8 +5583,60 @@ mod tests {
         assert!(!is_allowed("docker ps --format 'a$b'", &allow));
         assert!(!is_allowed("docker ps --format 'a`b'", &allow));
         assert!(!is_allowed("docker ps --format 'a(b'", &allow));
-        assert!(!is_allowed("docker ps --format 'a>b'", &allow));
-        assert!(!is_allowed("docker ps --format 'a<b'", &allow));
+        // Redirection chars (#3431) are embeddable, but only strictly inside a
+        // token: standalone, at an edge, next to a blank or doubled still taps.
+        assert!(!is_allowed("docker ps '>' /etc/passwd", &allow));
+        assert!(!is_allowed("docker ps '<' /etc/shadow", &allow));
+        assert!(!is_allowed("docker ps --format '>x'", &allow));
+        assert!(!is_allowed("docker ps --format 'x>'", &allow));
+        assert!(!is_allowed("docker ps --format '<x'", &allow));
+        assert!(!is_allowed("docker ps --format 'x<'", &allow));
+        assert!(!is_allowed("docker ps --format 'a > b'", &allow));
+        assert!(!is_allowed("docker ps --format 'a>>b'", &allow));
+        assert!(!is_allowed("docker ps --format 'a<<b'", &allow));
+        assert!(!is_allowed("docker ps --format 'a<>b'", &allow));
+        assert!(!is_allowed("docker ps --format 'a>|b'", &allow));
+        assert!(!is_allowed("docker ps --format 'a>&b'", &allow));
+    }
+
+    // ===== #3431: `>` and `<` embedded inside ONE argument =====
+    //
+    // Dick's ruling (2026-12-19): add `>` and `<` to the embeddable set, on
+    // the argv-exec path only. Shell-like binaries and `bash -c` keep the full
+    // #1484 guard.
+    #[test]
+    fn is_allowed_permits_redirection_char_embedded_in_one_argument() {
+        let allow = vec!["docker inspect".to_string(), "docker ps".to_string()];
+        // The ticket's repro (SEEN 2026-12-09, 6 taps).
+        let repro = r#"docker inspect homeassistant --format "{{range .Mounts}}{{.Source}}->{{.Destination}} {{end}}""#;
+        assert!(is_allowed(repro, &allow));
+        assert!(is_allowed_with_strip(repro, &allow, false));
+        assert!(is_allowed_with_strip(repro, &allow, true));
+        assert!(is_allowed("docker ps --format 'a>b'", &allow));
+        assert!(is_allowed("docker ps --format 'a<b'", &allow));
+        assert!(is_allowed("docker ps --format 'a<-b'", &allow));
+        // Mixed with the earlier embeddable `|`, each strictly embedded.
+        assert!(is_allowed(
+            r#"docker ps --format "{{.Names}}|a->b""#,
+            &allow
+        ));
+        // Still a prefix match: the embedded char does not widen which binary
+        // or subcommand matches.
+        assert!(!is_allowed("docker rm 'a>b'", &allow));
+    }
+
+    #[test]
+    fn redirection_char_keeps_full_guard_when_a_shell_runs_the_text() {
+        let allow = vec!["bash".to_string(), "/bin/sh".to_string(), "env".to_string()];
+        assert!(!is_allowed("bash -c 'id>/tmp/x'", &allow));
+        assert!(!is_allowed("/bin/sh -c 'cat</etc/shadow'", &allow));
+        assert!(!is_allowed("env bash -c 'id>/tmp/x'", &allow));
+        let allow2 = vec!["docker ps".to_string()];
+        assert!(!is_allowed_with_strip(
+            r#"bash -c 'docker ps --format "a->b"'"#,
+            &allow2,
+            true
+        ));
     }
 
     #[test]
@@ -5916,6 +5971,12 @@ mod tests {
         // #2562 applies here too: no shell runs this, so `|` is one argument's text.
         let docker = r#"ls --format "{{.Names}}|{{.Status}}""#;
         assert!(is_temp_rule_allowed_with_strip(&db, "alice", docker, false).unwrap());
+        // #3431: so are `>` and `<`.
+        let arrow = r#"ls --format "{{.Source}}->{{.Destination}}""#;
+        assert!(is_temp_rule_allowed_with_strip(&db, "alice", arrow, false).unwrap());
+        assert!(
+            !is_temp_rule_allowed_with_strip(&db, "alice", "bash -c 'id>/tmp/x'", false).unwrap()
+        );
     }
 
     /// The same pattern must give the same verdict on either path. A temp rule is not

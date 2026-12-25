@@ -14,7 +14,7 @@ content here
 EOF
 ```
 
-Checked 2026-10-29: `printf 'x\n' | sudo cat /etc -` printed `x`. The redirect `>/dev/null` is
+Checked 2026-10-29: `printf 'x\n' | sudo cat /etc -` printed `x` (that form has needed a tap since dotfiles #3533). The redirect `>/dev/null` is
 outside the sudo call, so it runs as you. That is correct here: `tee` writes the file as root.
 
 What does not work: anything interactive (`vim`, `nano`, `less`, `htop`, a password prompt).

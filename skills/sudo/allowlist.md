@@ -60,6 +60,13 @@ aisudo sees it. The denial is silent to the approver. So:
 `/home/rich/git/dotfiles`). Propose the change to the template, not to the installed copy:
 a dotfiles run overwrites a hand edit. Check with `grep -l 'Managed by dotfiles' /etc/aisudo/conf.d/*.toml`.
 
+**Operator characters in an argument.** `|`, `>` or `<` strictly inside one quoted argument does
+not cause a tap: `docker ps --format "{{.Names}}|{{.Status}}"`. The exception is a command that can
+hand the argument to a shell, where the character is live: `docker exec`, `ssh`, `su`, `make`,
+`awk`, `timeout`, `bash -c` and similar then ask, even when allowlisted. The daemon knows these by name
+(`hands_argument_to_shell` in `socket.rs`). Before you allowlist a script or tool that passes an
+argument to a shell and is not on that list, give the entry an argument policy (below).
+
 Keep each entry narrow. Matching is a prefix match on the whole command string, so
 `"systemctl"` allows every `systemctl` subcommand. Do not allowlist a command that can run
 arbitrary code or write arbitrary files as root (`cp` to any path, an interpreter) unless an

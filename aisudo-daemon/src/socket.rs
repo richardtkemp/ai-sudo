@@ -3058,10 +3058,115 @@ fn contains_hidden_operator(command: &str) -> bool {
 /// grouping, newline) are never relaxed.
 const EMBEDDABLE_OPERATOR_CHARS: [char; 3] = ['|', '>', '<'];
 
-/// Binaries that interpret their arguments as shell text (or launch something
-/// that does). A segment led by one of these keeps the full #1484 guard: its
-/// "embedded" operators are live to the shell it starts.
-const SHELL_LIKE_BINARIES: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "env"];
+/// Shells. Text given to one with `-c` is a script, so an "embedded" operator
+/// in it is live.
+const SHELL_BINARIES: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ksh", "ash", "mksh", "rbash", "csh", "tcsh", "fish", "busybox",
+];
+
+/// Commands that hand an argument to a shell (`ssh`, `su -c`, `watch`, a make
+/// variable in a recipe, awk's `print | "cmd"`), or run another command that may
+/// (`timeout 5 ssh ...`). Not every command that can do this is here: see
+/// `hands_argument_to_shell`.
+const SHELL_LAUNCHERS: &[&str] = &[
+    // remote shells
+    "ssh",
+    "autossh",
+    "sshpass",
+    "mosh",
+    "rsh",
+    "scp",
+    "rsync",
+    // another user or namespace
+    "su",
+    "runuser",
+    "sg",
+    "sudo",
+    "doas",
+    "pkexec",
+    "nsenter",
+    "unshare",
+    "chroot",
+    "setpriv",
+    "systemd-run",
+    "machinectl",
+    // run a command given as arguments
+    "env",
+    "timeout",
+    "gtimeout",
+    "nice",
+    "ionice",
+    "nohup",
+    "setsid",
+    "stdbuf",
+    "time",
+    "xargs",
+    "parallel",
+    "watch",
+    "flock",
+    "script",
+    "strace",
+    // run shell text of their own
+    "make",
+    "gmake",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+];
+
+/// Container clients: only these subcommands run something, so `docker ps` and
+/// `docker inspect` keep the embedded exemption.
+const CONTAINER_CLIENTS: &[&str] = &[
+    "docker",
+    "docker-compose",
+    "podman",
+    "podman-compose",
+    "nerdctl",
+    "ctr",
+    "crictl",
+    "kubectl",
+    "lxc",
+    "incus",
+];
+const CONTAINER_RUN_SUBCOMMANDS: &[&str] = &["exec", "run", "create", "debug", "shell"];
+
+/// True if the command may hand one of its arguments to a shell (#3498). Such a
+/// segment keeps the full #1484 guard, although the daemon itself starts no shell.
+///
+/// This recognises known commands, plus any argv that names a shell and gives it
+/// `-c`. A command on none of the lists that starts a shell out of sight (a
+/// wrapper script, `tar --to-command`) is NOT recognised: its allowlist entry
+/// needs an `allowlist_args` policy whose `operand_chars` omit `|`, `<` and `>`.
+fn hands_argument_to_shell(argv: &[String]) -> bool {
+    fn base(arg: &str) -> &str {
+        arg.rsplit('/').next().unwrap_or(arg)
+    }
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let binary = base(first);
+    if SHELL_BINARIES.contains(&binary) || SHELL_LAUNCHERS.contains(&binary) {
+        return true;
+    }
+    // Any position, because options can come first (`docker --context x exec`).
+    if CONTAINER_CLIENTS.contains(&binary)
+        && argv[1..]
+            .iter()
+            .any(|a| CONTAINER_RUN_SUBCOMMANDS.contains(&a.as_str()))
+    {
+        return true;
+    }
+    // `<launcher> ... bash -lc TEXT`. The `-c` is required, because a shell's name
+    // alone is often data: `docker inspect bash --format ...`.
+    argv.iter()
+        .position(|a| SHELL_BINARIES.contains(&base(a)))
+        .is_some_and(|i| {
+            argv[i + 1..]
+                .iter()
+                .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+        })
+}
 
 /// True if the operator char at `i` in `token` sits strictly inside the token,
 /// with a non-blank, non-operator character on each side.
@@ -3079,14 +3184,14 @@ fn is_embedded_operator(token: &[char], i: usize) -> bool {
 /// inside one argument (see `is_embedded_operator`). A standalone operator
 /// token (`'|'`, `";"`) still counts, as does any operator at a token edge,
 /// next to a blank, or doubled (`&&`, `||`). Falls back to the strict check if
-/// the segment cannot be split, or if its binary is shell-like.
+/// the segment cannot be split, or if the command may hand an argument to a
+/// shell of its own (`hands_argument_to_shell`).
 fn contains_non_embedded_operator(command: &str) -> bool {
     let argv = match split_command_argv(command) {
         Ok(a) => a,
         Err(_) => return contains_hidden_operator(command),
     };
-    let binary = argv[0].rsplit('/').next().unwrap_or(&argv[0]);
-    if SHELL_LIKE_BINARIES.contains(&binary) {
+    if hands_argument_to_shell(&argv) {
         return contains_hidden_operator(command);
     }
     argv.iter().any(|arg| {
@@ -5661,6 +5766,70 @@ mod tests {
             &allow2,
             true
         ));
+    }
+
+    // ===== #3498: a command that hands its argument to a shell of its own =====
+    //
+    // The daemon starts no shell for these, but the command does, so an
+    // embedded `|`, `>` or `<` is live there and needs a tap.
+    #[test]
+    fn embedded_operator_needs_a_tap_when_the_command_runs_its_argument_in_a_shell() {
+        // (allowlist entry, the rest of the command)
+        let cases = [
+            // The ticket's three.
+            ("docker exec", "web sh -c 'id>/x'"),
+            ("ssh host", "'cmd>f'"),
+            ("su", "-c 'id>/x' postgres"),
+            // The same, by path, by a client option, by a launcher in front.
+            ("/usr/bin/ssh host", "uptime 'x|tee'"),
+            ("docker", "--context prod exec web sh -c 'id>/x'"),
+            ("docker compose", "exec db su postgres -c 'pg_dump>/x'"),
+            ("docker run", "--health-cmd 'id>/x' alpine"),
+            ("kubectl exec", "pod -- sh -c 'cat</x'"),
+            ("timeout 5 ssh host", "'cmd>f'"),
+            ("nsenter -t 1 -m", "sh -c 'id|tee'"),
+            ("watch", "'df>/x'"),
+            ("make -C /repo update", "'V=x>/etc/y'"),
+            ("awk", "'{print \"id\"|\"sh\"}' /etc/hosts"),
+            ("dash", "-c 'id>/x'"),
+            ("fish", "-c 'id>/x'"),
+            // An unlisted launcher: the shell and its -c give it away.
+            ("some-launcher", "/bin/bash -c 'id>/x'"),
+            ("some-launcher", "bash -o pipefail -lc 'id|tee'"),
+        ];
+        let mut auto_approved = Vec::new();
+        for (entry, rest) in cases {
+            let allow = vec![entry.to_string()];
+            let command = format!("{entry} {rest}");
+            for strip in [false, true] {
+                if is_allowed_with_strip(&command, &allow, strip) {
+                    auto_approved.push(format!("strip={strip}: {command}"));
+                }
+            }
+        }
+        assert!(auto_approved.is_empty(), "{auto_approved:#?}");
+        // Only the embedded exemption goes: with no operator char the entry works.
+        for (entry, rest) in [
+            ("docker exec", "web sh -c id"),
+            ("ssh host", "uptime"),
+            ("make -C /repo update", "V=1"),
+        ] {
+            assert!(is_allowed(&format!("{entry} {rest}"), &[entry.to_string()]));
+        }
+    }
+
+    #[test]
+    fn a_shell_name_as_plain_data_keeps_the_embedded_exemption() {
+        for (entry, rest) in [
+            ("docker inspect", r#"bash --format "{{.Name}}->{{.Id}}""#),
+            ("docker image inspect", r#"bash --format "{{.Id}}|{{.Os}}""#),
+            ("docker logs", "exec-worker --since 'a|b'"),
+            ("journalctl", "-u ssh --grep 'error|fail'"),
+            ("journalctl", "-t su --grep 'error|fail'"),
+        ] {
+            let command = format!("{entry} {rest}");
+            assert!(is_allowed(&command, &[entry.to_string()]), "{command}");
+        }
     }
 
     #[test]

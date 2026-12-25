@@ -38,6 +38,16 @@ pub struct Config {
     #[serde(default)]
     pub allowlist_args: AllowlistArgs,
 
+    /// Allowlist pattern -> shell-special or whitespace characters that its
+    /// operands may also contain (#3537). `Config::load` copies each value into
+    /// `ArgRule::extra_chars`; an entry without a policy is not affected.
+    ///
+    /// A top-level table, not an `ArgRule` key: a daemon that predates it ignores
+    /// the table and asks for a tap, where an unknown `ArgRule` key would make it
+    /// reject the whole config.
+    #[serde(default)]
+    pub allowlist_args_extra_chars: std::collections::HashMap<String, String>,
+
     /// Commands that auto-approve when run as a named user (`sudo -u <user>`, #2799).
     /// Keys are target users, values are command patterns (same matching as `allowlist`).
     ///
@@ -65,6 +75,7 @@ pub struct Config {
 
 /// Argument policy for one allowlist entry (#2699). Fail-closed: an argument
 /// that is not an exact listed flag and not a permitted operand needs a tap.
+/// Arguments are judged as the command receives them, after quotes are removed.
 ///
 /// A prefix denylist of bad flags cannot do this job: apt accepts grouped
 /// short options (`-qoDPkg::Pre-Invoke::=cmd`), so `-o` hides inside a token
@@ -81,8 +92,8 @@ pub struct ArgRule {
     /// Characters an operand (a token not starting with `-`) may contain.
     /// `a-z` style ranges are allowed; a `-` at either end is literal.
     /// Absent means no operands are allowed. Shell-special characters (quotes,
-    /// `$`, `\`, globs, braces, `~`, whitespace...) never pass, even if listed:
-    /// an operand must read the same with and without a shell.
+    /// `$`, `\`, globs, braces, `~`, whitespace...) do not pass even if listed
+    /// here; see `Config::allowlist_args_extra_chars`.
     #[serde(default)]
     pub operand_chars: Option<String>,
 
@@ -96,6 +107,10 @@ pub struct ArgRule {
     /// package file.
     #[serde(default)]
     pub operand_deny_suffixes: Vec<String>,
+
+    /// Filled from `Config::allowlist_args_extra_chars`, never read from the policy.
+    #[serde(skip)]
+    pub extra_chars: String,
 }
 
 /// Allowlist pattern -> its argument policy.
@@ -709,9 +724,14 @@ impl Config {
             base = merge_toml_values(base, overlay.clone());
         }
 
-        let config: Config = base
+        let mut config: Config = base
             .try_into()
             .map_err(|e| anyhow::anyhow!("invalid config after merging drop-ins: {}", e))?;
+        for (pattern, chars) in &config.allowlist_args_extra_chars {
+            if let Some(rule) = config.allowlist_args.get_mut(pattern) {
+                rule.extra_chars.clone_from(chars);
+            }
+        }
         Ok(config)
     }
 }
@@ -913,6 +933,38 @@ operand_deny_suffixes = ["-", ".deb"]
         assert_eq!(rule.operand_chars.as_deref(), Some("a-z0-9+.:=~-"));
         assert_eq!(rule.operand_deny_prefixes, vec!["."]);
         assert_eq!(rule.operand_deny_suffixes, vec!["-", ".deb"]);
+    }
+
+    #[test]
+    fn allowlist_args_extra_chars_come_only_from_their_own_table() {
+        let tmp = TempDir::new().unwrap();
+        let conf_d = tmp.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        let path = write_main_config(tmp.path(), BASE_CONFIG);
+        let policy = "[allowlist_args.\"tool a\"]\noperand_chars = \"a-z{}\"\n\
+                      [allowlist_args.\"tool b\"]\noperand_chars = \"a-z\"\n";
+        fs::write(conf_d.join("a.toml"), policy).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.allowlist_args["tool a"].extra_chars, "");
+
+        // Another drop-in may hold the table. An entry with no policy is ignored.
+        fs::write(
+            conf_d.join("b.toml"),
+            "[allowlist_args_extra_chars]\n\"tool b\" = \"{}\"\n\"tool c\" = \"$\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.allowlist_args["tool a"].extra_chars, "");
+        assert_eq!(config.allowlist_args["tool b"].extra_chars, "{}");
+        assert_eq!(config.allowlist_args.len(), 2);
+
+        // Inside a policy the key is an error, as for any unknown key.
+        fs::write(
+            conf_d.join("a.toml"),
+            "[allowlist_args.\"tool a\"]\nextra_chars = \"{}\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(&path).is_err());
     }
 
     #[test]

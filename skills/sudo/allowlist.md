@@ -77,7 +77,10 @@ when every argument is a listed flag or a permitted operand. Anything else asks;
 denied. The NUC's `apt install` has one: package names and a few flags (`-y`,
 `--no-install-recommends`, ...) run without a tap; `-o`, `-c`, a path or `.deb`, or `pkg-`
 (remove) asks. So `sudo -l` showing `apt install` does not mean every `apt install` form
-auto-approves: check with `sudo -n`. Keys and rules: `aisudo.toml.example`.
+auto-approves: check with `sudo -n`. The policy sees each argument with its quotes removed, as the
+command receives it, so quoting never changes the answer. A space or a shell-special character
+(braces, globs, `~`, `|`) asks unless the entry lists it in `[allowlist_args_extra_chars]`. Keys and
+rules: `aisudo.toml.example`.
 
 **Rules for another user (`[allowlist_run_as]`).** A rule says which user it runs as. A normal
 entry means root, so `sudo -u rich <cmd>` still asks even when `<cmd>` is allowlisted. The reverse

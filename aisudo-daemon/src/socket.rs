@@ -538,33 +538,33 @@ fn trim_segment(raw: &str) -> String {
 /// An entry with an argument policy in `args` matches only when every argument
 /// after the pattern passes that policy (#2699). If it fails, the other entries
 /// are still tried, so an unrestricted entry elsewhere keeps working.
-fn is_single_command_allowed(command: &str, allowlist: &[String], args: &AllowlistArgs) -> bool {
-    for pattern in allowlist {
-        let rest = if command == pattern {
-            ""
-        } else if command.starts_with(pattern.as_str())
-            && command.as_bytes().get(pattern.len()) == Some(&b' ')
-        {
-            &command[pattern.len() + 1..]
-        } else {
-            continue;
+/// `via_shell`: see `all_segments_match`.
+fn is_single_command_allowed(
+    command: &str,
+    allowlist: &[String],
+    args: &AllowlistArgs,
+    via_shell: bool,
+) -> bool {
+    allowlist.iter().any(|pattern| {
+        let Some(rest) = command.strip_prefix(pattern.as_str()) else {
+            return false;
         };
-        match args.get(pattern) {
-            None => return true,
-            Some(rule) if args_pass_rule(rest, rule) => return true,
-            Some(_) => {}
+        if !rest.is_empty() && !rest.starts_with(' ') {
+            return false;
         }
-    }
-    false
+        match args.get(pattern) {
+            None => true,
+            Some(rule) if via_shell => shell_text_passes_rule(rest, rule),
+            Some(rule) => argv_passes_rule(command, pattern, rule),
+        }
+    })
 }
 
-/// Characters that never pass as an operand under an argument policy, even if
-/// the policy's `operand_chars` lists them. Each one can make a shell (the
-/// inner command of a stripped `bash -c` wrapper) produce different argv words
-/// than the whitespace split that the no-shell exec path uses: quoting and
-/// escapes, expansion (`$`, backtick, `~`, braces, globs), comments, and
-/// operators. With them excluded, both paths see the same tokens, so a hidden
-/// `-o` cannot appear after the check.
+/// Characters that pass in an operand only when the entry opts in to them with
+/// `allowlist_args_extra_chars`; `operand_chars` alone is not enough. A shell can
+/// turn text that holds one into different argv words: quoting and escapes,
+/// expansion (`$`, backtick, `~`, braces, globs), comments, and operators.
+/// Whitespace is held back in the same way (`argv_passes_rule`).
 const OPERAND_FORBIDDEN_CHARS: &[char] = &[
     '\'', '"', '\\', '$', '`', '~', '{', '}', '*', '?', '[', ']', '!', '#', '&', '|', ';', '<',
     '>', '(', ')',
@@ -592,31 +592,52 @@ fn charset_contains(set: &str, c: char) -> bool {
 }
 
 /// Check the arguments after an allowlist pattern against its policy (#2699).
-/// Tokens are split on whitespace, as the no-shell exec path splits them.
-fn args_pass_rule(rest: &str, rule: &ArgRule) -> bool {
-    rest.split_whitespace().all(|tok| {
-        if rule.flags.iter().any(|f| f == tok) {
-            return true;
-        }
-        if tok.starts_with('-') {
-            return false;
-        }
-        let Some(set) = rule.operand_chars.as_deref() else {
-            return false;
-        };
-        if rule
-            .operand_deny_prefixes
+/// They are split by the exec path's own splitter, so the policy sees each
+/// argument as the command will receive it, however it was quoted (#3537).
+fn argv_passes_rule(command: &str, pattern: &str, rule: &ArgRule) -> bool {
+    let (Ok(argv), Ok(entry)) = (split_command_argv(command), split_command_argv(pattern)) else {
+        return false;
+    };
+    let Some(args) = argv.strip_prefix(entry.as_slice()) else {
+        return false;
+    };
+    args.iter().all(|arg| arg_passes_rule(arg, rule, true))
+}
+
+/// The same check for text that a shell will read (a stripped `bash -c` wrapper).
+/// The splitter does not expand as a shell does, so here every quote, special
+/// character and opted-in extra character fails.
+fn shell_text_passes_rule(rest: &str, rule: &ArgRule) -> bool {
+    rest.split_whitespace()
+        .all(|word| arg_passes_rule(word, rule, false))
+}
+
+fn arg_passes_rule(arg: &str, rule: &ArgRule, extra_chars: bool) -> bool {
+    if rule.flags.iter().any(|f| f == arg) {
+        return true;
+    }
+    if arg.starts_with('-') {
+        return false;
+    }
+    let Some(set) = rule.operand_chars.as_deref() else {
+        return false;
+    };
+    if rule
+        .operand_deny_prefixes
+        .iter()
+        .any(|prefix| arg.starts_with(prefix.as_str()))
+        || rule
+            .operand_deny_suffixes
             .iter()
-            .any(|prefix| tok.starts_with(prefix.as_str()))
-            || rule
-                .operand_deny_suffixes
-                .iter()
-                .any(|suffix| tok.ends_with(suffix.as_str()))
-        {
-            return false;
-        }
-        tok.chars()
-            .all(|c| !OPERAND_FORBIDDEN_CHARS.contains(&c) && charset_contains(set, c))
+            .any(|suffix| arg.ends_with(suffix.as_str()))
+    {
+        return false;
+    }
+    arg.chars().all(|c| {
+        (extra_chars && rule.extra_chars.contains(c))
+            || (!c.is_whitespace()
+                && !OPERAND_FORBIDDEN_CHARS.contains(&c)
+                && charset_contains(set, c))
     })
 }
 
@@ -3137,7 +3158,8 @@ const CONTAINER_RUN_SUBCOMMANDS: &[&str] = &["exec", "run", "create", "debug", "
 /// This recognises known commands, plus any argv that names a shell and gives it
 /// `-c`. A command on none of the lists that starts a shell out of sight (a
 /// wrapper script, `tar --to-command`) is NOT recognised: its allowlist entry
-/// needs an `allowlist_args` policy whose `operand_chars` omit `|`, `<` and `>`.
+/// needs an `allowlist_args` policy, which refuses `|`, `<` and `>` unless the entry
+/// opts in to them.
 fn hands_argument_to_shell(argv: &[String]) -> bool {
     fn base(arg: &str) -> &str {
         arg.rsplit('/').next().unwrap_or(arg)
@@ -3213,8 +3235,12 @@ fn is_allowed(command: &str, allowlist: &[String]) -> bool {
 /// text will be interpreted by a shell (the inner command of a stripped `bash -c`
 /// wrapper): then any quoted operator char blocks auto-approve (#1484). When false,
 /// the command is exec'd as argv with no shell, and an operator char embedded inside
-/// one argument is allowed (#2562).
-fn all_segments_match(command: &str, via_shell: bool, matches: &dyn Fn(&str) -> bool) -> bool {
+/// one argument is allowed (#2562). `matches` gets `via_shell` too.
+fn all_segments_match(
+    command: &str,
+    via_shell: bool,
+    matches: &dyn Fn(&str, bool) -> bool,
+) -> bool {
     // Try parsing as a command chain. If parsing fails (rejected metacharacters,
     // unterminated quotes, etc.), deny the command.
     let segments = match parse_command_chain(command) {
@@ -3230,7 +3256,7 @@ fn all_segments_match(command: &str, via_shell: bool, matches: &dyn Fn(&str) -> 
         } else {
             contains_non_embedded_operator(&seg.command)
         };
-        !hidden && matches(&seg.command)
+        !hidden && matches(&seg.command, via_shell)
     })
 }
 
@@ -3243,7 +3269,7 @@ fn all_segments_match(command: &str, via_shell: bool, matches: &dyn Fn(&str) -> 
 fn all_segments_match_with_strip(
     command: &str,
     strip: bool,
-    matches: &dyn Fn(&str) -> bool,
+    matches: &dyn Fn(&str, bool) -> bool,
 ) -> bool {
     if !strip {
         return all_segments_match(command, false, matches);
@@ -3408,8 +3434,8 @@ fn is_allowed_with_strip_args(
     args: &AllowlistArgs,
     strip: bool,
 ) -> bool {
-    all_segments_match_with_strip(command, strip, &|c| {
-        is_single_command_allowed(c, allowlist, args)
+    all_segments_match_with_strip(command, strip, &|c, via_shell| {
+        is_single_command_allowed(c, allowlist, args, via_shell)
     })
 }
 
@@ -3434,7 +3460,7 @@ fn is_temp_rule_allowed_with_strip(
     strip: bool,
 ) -> Result<bool> {
     let rules = active_temp_rule_patterns(db, user)?;
-    Ok(all_segments_match_with_strip(command, strip, &|c| {
+    Ok(all_segments_match_with_strip(command, strip, &|c, _| {
         is_single_command_temp_rule_allowed(c, &rules)
     }))
 }
@@ -5029,6 +5055,151 @@ mod tests {
         ));
     }
 
+    // --- #3537: a policy judges each argument as the command receives it --------
+
+    /// The borgmatic policy the NUC ships (dotfiles
+    /// assets/aisudo/templates/conf.d/borgmatic.toml.j2), shortened, loaded the way
+    /// the daemon loads it. `extra` is appended to the drop-in.
+    fn borgmatic_config(extra: &str) -> (Vec<String>, AllowlistArgs) {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("conf.d")).unwrap();
+        let main = dir.path().join("aisudo.toml");
+        std::fs::write(&main, "").unwrap();
+        let dropin = r#"
+            allowlist = ["borgmatic -c /etc/borgmatic/nuc.yaml list"]
+
+            [allowlist_args."borgmatic -c /etc/borgmatic/nuc.yaml list"]
+            flags = ["--archive", "--find", "--format", "--last", "--short"]
+            operand_chars = "A-Za-z0-9/._:,+-"
+            operand_deny_prefixes = ["borg", "create", "repo-delete"]
+        "#;
+        std::fs::write(
+            dir.path().join("conf.d/borgmatic.toml"),
+            format!("{dropin}\n{extra}"),
+        )
+        .unwrap();
+        let config = crate::config::Config::load(main.to_str().unwrap()).unwrap();
+        (config.allowlist, config.allowlist_args)
+    }
+
+    const BORGMATIC_BRACES: &str = r#"
+        [allowlist_args_extra_chars]
+        "borgmatic -c /etc/borgmatic/nuc.yaml list" = "{}"
+    "#;
+
+    fn borgmatic_allowed(tail: &str, extra: &str) -> bool {
+        let (list, args) = borgmatic_config(extra);
+        let command = format!("borgmatic -c /etc/borgmatic/nuc.yaml list {tail}");
+        is_allowed_with_strip_args(&command, &list, &args, false)
+    }
+
+    #[test]
+    fn arg_policy_judges_a_quoted_argument_by_its_text() {
+        for tail in [
+            // What the client sends for separate arguments, and other spellings of it.
+            "--archive 'nuc-2026-12-21T00:06:39.266900' --short",
+            r#"--archive "nuc-2026-12-21T00:06:39.266900""#,
+            r"--archive nuc-2026-12-21T00\:06\:39.266900",
+            "--archive nuc-2026-12-21T00:06:39.266900",
+            "'--last' 1",
+        ] {
+            assert!(borgmatic_allowed(tail, ""), "should auto-approve: {tail}");
+        }
+        assert!(apt_allowed("apt list 'zlib1g:amd64'"));
+        assert!(apt_allowed("apt install 'vim=2:9.1.0016-1ubuntu7.8'"));
+    }
+
+    #[test]
+    fn arg_policy_quoting_does_not_hide_an_option_or_a_denied_operand() {
+        for tail in [
+            "'repo-delete'",
+            r#""repo-delete""#,
+            "repo-'delete'",
+            r"re\po-delete",
+            r"\repo-delete",
+            "'' repo-delete",
+            "''repo-delete",
+            "--last 1 'create'",
+            "'--override' x",
+            "--over''ride x",
+            r"\-\-override x",
+            r#""--local-path" /bin/echo"#,
+            "'--local-path=/bin/echo'",
+            // One argument to borgmatic, which is no listed flag.
+            "'--last 1'",
+        ] {
+            for extra in ["", BORGMATIC_BRACES] {
+                assert!(!borgmatic_allowed(tail, extra), "must need a tap: {tail}");
+            }
+        }
+        for cmd in [
+            "apt install '-oDPkg::Pre-Invoke::=touch' vim",
+            "apt install 'evil.deb'",
+            "apt install evil.'deb'",
+            "apt install 'openssh-server-'",
+            "apt install './x'",
+        ] {
+            assert!(!apt_allowed(cmd), "must need a tap: {cmd}");
+        }
+    }
+
+    #[test]
+    fn arg_policy_passes_a_special_character_only_when_the_entry_opts_in() {
+        for tail in [
+            "--format '{archive}{NL}'",
+            "--format {archive}{NL}",
+            "--last 1 --format '{archive},{time}{NL}'",
+        ] {
+            assert!(!borgmatic_allowed(tail, ""), "no opt-in: {tail}");
+            assert!(borgmatic_allowed(tail, BORGMATIC_BRACES), "opt-in: {tail}");
+        }
+        // The opt-in covers its own characters and nothing else.
+        for tail in [
+            "--format '{archive} {time}'",
+            "--format '{archive}*'",
+            "--format '{archive}~'",
+            "--format '{archive}$x'",
+            "--format '{archive};x'",
+            "--format '{archive}|x'",
+            r#"--format "{archive}'""#,
+            r"--format '{archive}\'",
+            "--format '{archive}\n'",
+        ] {
+            assert!(!borgmatic_allowed(tail, BORGMATIC_BRACES), "{tail:?}");
+        }
+        // An opt-in for another entry does nothing here.
+        assert!(!borgmatic_allowed(
+            "--format '{archive}'",
+            "[allowlist_args_extra_chars]\nborgmatic = \"{}\""
+        ));
+        // Whitespace can be opted in: `--since '1 hour ago'` is one argument. The
+        // value is a list of characters, not a range.
+        let spaced = "[allowlist_args_extra_chars]\n\
+                      \"borgmatic -c /etc/borgmatic/nuc.yaml list\" = \" -~\"";
+        assert!(borgmatic_allowed("--find 'a b'", spaced));
+        assert!(!borgmatic_allowed("--find '{a}'", spaced));
+        assert!(!borgmatic_allowed("--find 'a b' ' create' create", spaced));
+    }
+
+    #[test]
+    fn arg_policy_in_a_shell_wrapper_stays_literal() {
+        // A real shell reads the text of a stripped `bash -c '...'`, and it can
+        // expand what the argv splitter leaves alone.
+        let (list, args) = borgmatic_config(BORGMATIC_BRACES);
+        let run = |tail: &str| {
+            is_allowed_with_strip_args(
+                &format!("bash -c \"borgmatic -c /etc/borgmatic/nuc.yaml list {tail}\""),
+                &list,
+                &args,
+                true,
+            )
+        };
+        assert!(run("--last 1"), "control");
+        assert!(!run("--find {x,--override}"));
+        assert!(!run("--find 'x'"));
+        assert!(!run("--last 1' '--override"));
+    }
+
     #[test]
     fn arg_policy_applies_per_entry_and_other_entries_still_match() {
         let (mut list, args) = apt_allowlist_and_args();
@@ -5079,6 +5250,7 @@ mod tests {
                 operand_chars: Some(" -~".to_string()), // all printable ASCII
                 operand_deny_prefixes: vec![],
                 operand_deny_suffixes: vec![],
+                extra_chars: String::new(),
             },
         );
         let list = vec!["tool".to_string()];
@@ -5092,12 +5264,29 @@ mod tests {
             if matches!(c, '&' | '|' | ';' | '<' | '>' | '(' | ')' | '`') {
                 continue; // the chain parser rejects these before the policy runs
             }
-            let cmd = format!("tool x{c}y");
-            assert!(
-                !is_allowed_with_strip_args(&cmd, &list, &args, false),
-                "must need a tap: {cmd}"
-            );
+            // An unquoted backslash is not here: `x\y` reaches the command as `xy`.
+            if *c != '\\' {
+                let cmd = format!("tool x{c}y");
+                assert!(
+                    !is_allowed_with_strip_args(&cmd, &list, &args, false),
+                    "must need a tap: {cmd}"
+                );
+            }
+            // Quoted, so the command receives the character itself (#3537).
+            if *c != '\'' {
+                let cmd = format!("tool 'x{c}y'");
+                assert!(
+                    !is_allowed_with_strip_args(&cmd, &list, &args, false),
+                    "must need a tap: {cmd}"
+                );
+            }
         }
+        assert!(!is_allowed_with_strip_args(
+            "tool 'x y'",
+            &list,
+            &args,
+            false
+        ));
     }
 
     #[test]

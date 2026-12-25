@@ -80,14 +80,22 @@
 #   operand_chars          chars an operand may use, "a-z" ranges; absent = no operands
 #   operand_deny_prefixes  operands starting with one of these need approval
 #   operand_deny_suffixes  operands ending with one of these need approval
-# Quotes, $, backslash, globs, braces and ~ never pass in an operand. Unknown
-# keys are a config error. (TOML: a [table] header owns the keys below it, so
+# Each argument is checked as the command receives it: quotes are removed first,
+# so 'libc6:amd64' and libc6:amd64 are the same. Whitespace, quotes, $,
+# backslash, globs, braces, ~ and operators do not pass in an operand, even if
+# operand_chars lists them, unless [allowlist_args_extra_chars] permits them for
+# that entry: its value is a plain list of characters, with no ranges. ; & $ ( )
+# and a backtick always need approval. An older daemon ignores that table, so it
+# asks. Unknown keys in a policy are a config error. (TOML: a [table] header owns the keys below it, so
 # put these after every top-level key, or in their own conf.d drop-in.)
 # [allowlist_args."apt install"]
 # flags = ["-y", "--no-install-recommends"]
 # operand_chars = "a-z0-9+.:=-"
 # operand_deny_prefixes = ["."]
 # operand_deny_suffixes = ["-", ".deb"]
+#
+# [allowlist_args_extra_chars]
+# "journalctl -u nginx" = " "    # with a policy: --since '1 hour ago'
 
 # --- macOS allowlist (uncomment on Darwin) ---------------------------
 # These are read-only commands safe to auto-approve on macOS. Linux users:
